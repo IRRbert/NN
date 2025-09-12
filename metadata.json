@@ -1,0 +1,6 @@
+{
+  "name": "Copy of Copy of NN 37 Convolutional Layers ok",
+  "description": "irgendwie scheint die Anzahl der neuronrn bei darwin für die Hidden layer begrenzt zu sein , oder jedenfalls nicht gleich der inputneuronen. Auch scheinen kaum neuronen oder Verbindungen zu sterben?",
+  "requestFramePermissions": [],
+  "prompt": ""
+}
