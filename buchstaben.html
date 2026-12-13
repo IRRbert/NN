@@ -1,0 +1,451 @@
+<!-- NN-Projekt v1.39 (2026-12-12) -->
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Buchstaben-Erkennung – nn.js</title>
+<style>
+  body { font-family: monospace; background: #111; color: #0f0; margin: 0; padding: 12px; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  button { font-family: monospace; background: #222; color: #0f0; border: 1px solid #0a0; padding: 6px 12px; margin: 2px; cursor: pointer; }
+  button:hover { background: #0a0; color: #000; }
+  input { font-family: monospace; background: #222; color: #0f0; border: 1px solid #0a0; padding: 6px; margin: 2px; width: 48px; }
+  .box { border: 1px solid #0a0; padding: 10px; margin-top: 10px; }
+  #gl { background: #000; display: block; }
+  #mini { image-rendering: pixelated; border: 1px solid #0a0; background: #000; }
+  .gross { font-size: 28px; }
+  small { color: #888; }
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/winbox@0.2.82/dist/winbox.bundle.min.js"></script>
+<script src="nn.js"></script>
+<script src="nn-editor.js"></script>
+</head>
+<body>
+<h1>Buchstaben-Erkennung</h1>
+<p><small>Prinzip: Die Simulation stellt den Input-Layer zur Verfügung (das Kamerabild als
+16×16-Bitmap). Das Netz verarbeitet ihn und gibt den Output-Layer zurück (die
+eingestellten Buchstaben). Trainiert wird mit Backpropagation (Schalter unten) –
+oder, bei ausgeschalteter Backpropagation, nur durch Mutation: 20 Netze, die
+besten bleiben, der Rest sind mutierte Kopien. Buchstabe in zufälliger Drehung
+und Lage.</small></p>
+
+<div class="box">
+  <button id="trainingBtn" onclick="trainingUmschalten()">Training: Start</button>
+  <button id="backpropBtn" onclick="backpropUmschalten()">Backpropagation: an</button>
+  <label>Buchstaben: <input type="number" id="buchstabenAnzahl" min="2" max="26" value="26" onchange="buchstabenAnzahlAendern()"></label>
+  <button onclick="neuerBuchstabe()">Neuer Buchstabe</button>
+  <button onclick="editorOeffnen()">NN-Editor öffnen</button>
+  <span id="status"></span>
+</div>
+
+<div class="box">
+  <canvas id="gl" width="256" height="256"></canvas>
+  <p>Wahrer Buchstabe: <span class="gross" id="wahr">–</span> &nbsp; Vermutung des Netzes: <span class="gross" id="rat">–</span></p>
+  <p>Genauigkeit (25 frische Beispiele): <b id="genau">–</b> &nbsp; Trainings-Schritte gesamt: <b id="schritte">0</b> &nbsp; letzter Verlust: <b id="verlust">–</b></p>
+  <p><small>Was das Netz sieht (16×16-Bitmap):</small><br><canvas id="mini" width="16" height="16" style="width:128px;height:128px"></canvas></p>
+</div>
+
+<div class="box">
+  <p><b>Rekorde</b></p>
+  <p>Gesamt: <span id="rekordGesamt">–</span></p>
+  <p>Dieses Netz (Netz <span id="netzNr">1</span>): <span id="rekordAktuell">–</span></p>
+  <p>Rekord-Kurve (beste Genauigkeit über die Trainings-Schritte) – dieses Netz grün, frühere Netze grau:</p>
+  <canvas id="rekordChart" width="480" height="180" style="width:100%;max-width:480px"></canvas>
+</div>
+
+<script>
+// --- three.js: Buchstabe als Plane mit Canvas-Textur ---
+const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split(''); // ganzes Alphabet (ASCII A–Z)
+let BUCHSTABEN = ALPHABET.slice(); // die Buchstaben, die gerade trainiert werden (2–26, einstellbar)
+const buchstabenCanvas = document.createElement('canvas');
+buchstabenCanvas.width = 256; buchstabenCanvas.height = 256;
+const bctx = buchstabenCanvas.getContext('2d');
+
+const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('gl'), preserveDrawingBuffer: true });
+renderer.setSize(256, 256);
+renderer.setClearColor(0x000000);
+const scene = new THREE.Scene();
+const kamera = new THREE.PerspectiveCamera(45, 1, 0.1, 10);
+kamera.position.set(0, 0, 3);
+const textur = new THREE.CanvasTexture(buchstabenCanvas);
+const ebene = new THREE.Mesh(
+  new THREE.PlaneGeometry(2, 2),
+  new THREE.MeshBasicMaterial({ map: textur })
+);
+scene.add(ebene);
+
+function buchstabeZeichnen(buchstabe) {
+  bctx.fillStyle = '#000';
+  bctx.fillRect(0, 0, 256, 256);
+  bctx.fillStyle = '#fff';
+  bctx.font = 'bold 228px monospace'; // 20 % größer als vorher (190px) – weniger Schwarz drumrum
+  bctx.textAlign = 'center';
+  bctx.textBaseline = 'middle';
+  bctx.fillText(buchstabe, 128, 138);
+  textur.needsUpdate = true;
+}
+
+function zufallsLage() {
+  ebene.rotation.z = (Math.random() * 0.8 - 0.4); // -0.4 .. 0.4
+  ebene.position.x = Math.random() * 0.5 - 0.25;
+  ebene.position.y = Math.random() * 0.5 - 0.25;
+}
+
+// Kamerabild -> 16x16-Graustufen-Bitmap (Liste von 16 Zeilen mit je 16 Werten).
+const miniCanvas = document.getElementById('mini');
+const miniCtx = miniCanvas.getContext('2d', { willReadFrequently: true });
+function kamerabildLesen() {
+  renderer.render(scene, kamera);
+  miniCtx.drawImage(renderer.domElement, 0, 0, 16, 16);
+  const daten = miniCtx.getImageData(0, 0, 16, 16).data;
+  const bitmap = [];
+  for (let y = 0; y < 16; y++) {
+    const zeile = [];
+    for (let x = 0; x < 16; x++) {
+      const i = (y * 16 + x) * 4;
+      zeile.push((daten[i] + daten[i + 1] + daten[i + 2]) / 3 / 255);
+    }
+    bitmap.push(zeile);
+  }
+  return bitmap;
+}
+
+// --- Netz: Input [Bitmap 16x16], Output [die eingestellten Buchstaben] ---
+function leereBitmap() {
+  const b = [];
+  for (let y = 0; y < 16; y++) b.push(new Array(16).fill(0));
+  return b;
+}
+// Neues Buchstaben-Netz mit so vielen Ausgangs-Neuronen wie Buchstaben
+// (die ersten N des Alphabets, z. B. 3 = A, B, C).
+function neuesBuchstabenNetz(anzahl) {
+  return new NNLib.NN({
+    name: 'Buchstaben-Netz',
+    inputExample: [leereBitmap()],
+    inputNames: ['Bitmap 16×16'],
+    hiddenSizes: [32],
+    outputExample: new Array(anzahl).fill(0),
+    outputNames: ALPHABET.slice(0, anzahl),
+    activation: 'tanh'
+  });
+}
+let net = neuesBuchstabenNetz(26);
+
+let wahrerBuchstabe = 'A';
+let schritteGesamt = 0;
+// Rekorde: beste Genauigkeit / kleinster Verlust – dieses Netz und
+// alle früheren Netze (Verlauf). Bei einer Netzänderung kommt der
+// bisherige Stand in den Verlauf und ein neues Netz fängt frisch an;
+// die Statistik bleibt mit den vorigen sichtbar.
+let netzNr = 1;
+let verlauf = []; // { netz, schritte, genauigkeit, verlust, kurve: [{x: Schritte, y: Genauigkeit}] }
+let rekordGenauigkeit = 0; // % (dieses Netz)
+let rekordVerlust = null; // kleinster mittlerer Verlust (dieses Netz)
+let kurveAktuell = []; // Rekord-Kurve dieses Netzes: ein Punkt je neuem Rekord
+
+// Rekord-Chart: Die Rekord-Kurve (beste Genauigkeit über die
+// Trainings-Schritte) – dieses Netz grün, frühere Netze grau.
+// Jeder Punkt ist ein neuer Rekord; die Kurve ist eine Stufe
+// (der Rekord bleibt, bis ein neuer kommt).
+function rekordChartZeichnen() {
+  var canvas = document.getElementById('rekordChart');
+  if (!canvas) return;
+  var ctx = canvas.getContext('2d');
+  var W = canvas.width, H = canvas.height;
+  ctx.fillStyle = '#111827'; ctx.fillRect(0, 0, W, H);
+  var links = 44, unten = 20, oben = 8, rechts = 8;
+  var bw = W - links - rechts, bh = H - oben - unten;
+  var kurven = verlauf.map(function (e) { return { punkte: e.kurve || [] }; });
+  kurven.push({ punkte: kurveAktuell, aktuell: true });
+  var xMax = 1;
+  kurven.forEach(function (k) { k.punkte.forEach(function (p) { if (p.x > xMax) xMax = p.x; }); });
+  var yMax = 100; // Genauigkeit in %
+  function px(x) { return links + x / xMax * bw; }
+  function py(y) { return oben + bh - y / yMax * bh; }
+  ctx.strokeStyle = '#374151'; ctx.fillStyle = '#9ca3af'; ctx.font = '11px monospace';
+  [0, 25, 50, 75, 100].forEach(function (v) {
+    ctx.beginPath(); ctx.moveTo(links, py(v)); ctx.lineTo(W - rechts, py(v)); ctx.stroke();
+    ctx.textAlign = 'right'; ctx.fillText(v + ' %', links - 4, py(v) + 4);
+  });
+  ctx.textAlign = 'left'; ctx.fillText('0', links, H - 6);
+  ctx.textAlign = 'right'; ctx.fillText(xMax + ' Schritte', W - rechts, H - 6);
+  var hatPunkte = false;
+  kurven.forEach(function (k) {
+    if (k.punkte.length === 0) return;
+    hatPunkte = true;
+    ctx.strokeStyle = k.aktuell ? '#4ade80' : '#6b7280';
+    ctx.lineWidth = k.aktuell ? 2 : 1;
+    ctx.beginPath();
+    ctx.moveTo(px(0), py(0));
+    var letzterY = 0;
+    k.punkte.forEach(function (p) {
+      ctx.lineTo(px(p.x), py(letzterY));
+      ctx.lineTo(px(p.x), py(p.y));
+      letzterY = p.y;
+    });
+    ctx.lineTo(px(xMax), py(letzterY));
+    ctx.stroke();
+  });
+  if (!hatPunkte) {
+    ctx.fillStyle = '#9ca3af'; ctx.textAlign = 'center';
+    ctx.fillText('noch keine Rekorde – Training starten', W / 2, H / 2);
+  }
+}
+
+function rekordeAnzeigen() {
+  document.getElementById('netzNr').textContent = netzNr;
+  document.getElementById('rekordAktuell').textContent =
+    (schritteGesamt > 0)
+      ? 'beste Genauigkeit ' + rekordGenauigkeit + ' %, kleinster Verlust ' + (rekordVerlust === null ? '–' : rekordVerlust.toFixed(4)) + ', ' + schritteGesamt + ' Schritte'
+      : 'noch nicht trainiert';
+  let besteGenauigkeit = rekordGenauigkeit, kleinsterVerlust = rekordVerlust;
+  verlauf.forEach(function (e) {
+    if (e.genauigkeit > besteGenauigkeit) besteGenauigkeit = e.genauigkeit;
+    if (e.verlust !== null && (kleinsterVerlust === null || e.verlust < kleinsterVerlust)) kleinsterVerlust = e.verlust;
+  });
+  document.getElementById('rekordGesamt').textContent =
+    (besteGenauigkeit > 0 || kleinsterVerlust !== null)
+      ? 'beste Genauigkeit ' + besteGenauigkeit + ' %, kleinster Verlust ' + (kleinsterVerlust === null ? '–' : kleinsterVerlust.toFixed(4))
+      : '–';
+  // Frühere Netze: ihre Rekord-Kurven stehen im Chart.
+  rekordChartZeichnen();
+}
+
+function argmax(arr) {
+  let best = 0;
+  for (let i = 1; i < arr.length; i++) if (arr[i] > arr[best]) best = i;
+  return best;
+}
+
+function raten() {
+  const bitmap = kamerabildLesen();
+  const ausgabe = net.forward([bitmap]).outputLayer;
+  document.getElementById('rat').textContent = BUCHSTABEN[argmax(ausgabe)];
+  return ausgabe;
+}
+
+function neuerBuchstabe() {
+  wahrerBuchstabe = BUCHSTABEN[Math.floor(Math.random() * BUCHSTABEN.length)];
+  buchstabeZeichnen(wahrerBuchstabe);
+  zufallsLage();
+  document.getElementById('wahr').textContent = wahrerBuchstabe;
+  raten();
+}
+
+function genauigkeitMessen() {
+  return genauigkeitVon(net, beispieleErzeugen(25));
+}
+
+// Frische Beispiele erzeugen (Buchstabe + Bitmap) – einmal je
+// Generation, damit alle Netze der Population auf denselben
+// Beispielen bewertet werden (fairer Vergleich).
+function beispieleErzeugen(n) {
+  const beispiele = [];
+  for (let i = 0; i < n; i++) {
+    const b = BUCHSTABEN[Math.floor(Math.random() * BUCHSTABEN.length)];
+    buchstabeZeichnen(b);
+    zufallsLage();
+    beispiele.push({ buchstabe: b, bitmap: kamerabildLesen() });
+  }
+  return beispiele;
+}
+// Genauigkeit eines Netzes auf gegebenen Beispielen (in %).
+function genauigkeitVon(kandidat, beispiele) {
+  let richtig = 0;
+  beispiele.forEach(function (bsp) {
+    if (BUCHSTABEN[argmax(kandidat.forward([bsp.bitmap]).flatOutput)] === bsp.buchstabe) richtig++;
+  });
+  return Math.round(richtig / beispiele.length * 100);
+}
+
+// Editor öffnen: Meldet jede Netzänderung (onChange).
+function editorOeffnen() {
+  openNNEditor(net, { title: 'NN-Editor – Buchstaben-Netz', onChange: netzGeaendert });
+}
+// Netz im Editor geändert: Hier gibt es nur ein Netz (keine Agenten) –
+// das Training läuft mit dem geänderten Netz weiter, die Anzeige
+// wird zurückgesetzt, neue Simulation ab dem geänderten Netz.
+// Der bisherige Stand (Rekorde) kommt in den Verlauf und bleibt mit
+// den vorigen Statistiken sichtbar.
+// Neues Netz anfangen (nach Editor-Änderung oder nach Änderung der
+// Buchstaben-Anzahl): Der bisherige Stand (Rekorde) kommt in den
+// Verlauf und bleibt mit den vorigen Statistiken sichtbar, ein neues
+// Netz fängt frisch an.
+function neuesNetzBeginnen(neuesNetz) {
+  if (schritteGesamt > 0) {
+    verlauf.push({ netz: netzNr, schritte: schritteGesamt, genauigkeit: rekordGenauigkeit, verlust: rekordVerlust, kurve: kurveAktuell });
+  }
+  netzNr++;
+  schritteGesamt = 0;
+  rekordGenauigkeit = 0;
+  rekordVerlust = null;
+  kurveAktuell = [];
+  net = neuesNetz;
+  // Bei Mutation (Backpropagation aus): Population aus dem neuen Netz
+  // neu aufbauen (wie Autoparcour) – das neue Netz ist das beste,
+  // der Rest mutierte Kopien.
+  if (!backpropAn) {
+    population = [net];
+    while (population.length < POPULATION) population.push(NNLib.NN.mutate(net, 0.2, 0.3));
+    bestesNetz = net;
+    generation = 0;
+  }
+  document.getElementById('genau').textContent = '–';
+  document.getElementById('verlust').textContent = '–';
+  document.getElementById('schritte').textContent = '0';
+  rekordeAnzeigen();
+}
+function netzGeaendert(geaendertesNetz) {
+  neuesNetzBeginnen(net); // der Editor ändert das Netz an Ort und Stelle
+  document.getElementById('status').textContent = 'Netz geändert – Training läuft mit dem geänderten Netz weiter.';
+}
+
+// Anzahl der Buchstaben einstellen (2–26): Das Netz bekommt so viele
+// Ausgangs-Neuronen wie Buchstaben (die ersten N des Alphabets) und
+// das Training fängt mit dem neuen Netz frisch an.
+function buchstabenAnzahlAendern() {
+  const eingabe = document.getElementById('buchstabenAnzahl');
+  let n = Math.floor(Number(eingabe.value));
+  if (!(n >= 2)) n = 2;
+  if (n > 26) n = 26;
+  eingabe.value = n;
+  if (n === BUCHSTABEN.length) return; // nichts zu tun
+  BUCHSTABEN = ALPHABET.slice(0, n);
+  neuesNetzBeginnen(neuesBuchstabenNetz(n));
+  // Editor auf das neue Netz umstellen, wenn er offen ist.
+  if (typeof NNEditor !== 'undefined' && NNEditor.istOffen()) {
+    NNEditor.open(net, { title: 'NN-Editor – Buchstaben-Netz', onChange: netzGeaendert });
+  }
+  neuerBuchstabe();
+  document.getElementById('status').textContent = 'Buchstaben: ' + n + ' (' + BUCHSTABEN.join('') + ') – neues Netz, Training fängt frisch an.';
+}
+
+// --- Backpropagation an/aus + Lernen nur durch Mutation ------------------
+// Backpropagation an (Standard, wie bisher): trainieren() macht
+// 100 Schritte Backpropagation. Aus: Das Netz lernt nur durch
+// Mutation (Evolution, wie Autoparcour/Ball fangen) – eine Population
+// von 20 Netzen, bewertet auf denselben 25 frischen Beispielen
+// (Genauigkeit = Fitness), die besten 4 bleiben, der Rest sind
+// mutierte Kopien von zufälligen Eliten. Das beste Netz wird das
+// angezeigte Netz (net), der Editor folgt ihm, wenn er offen ist.
+let backpropAn = true;
+const POPULATION = 20;
+let population = null; // nur bei Backpropagation aus
+let bestesNetz = net;
+let generation = 0;
+
+function backpropUmschalten() {
+  const btn = document.getElementById('backpropBtn');
+  backpropAn = !backpropAn;
+  if (!backpropAn) {
+    population = [net];
+    while (population.length < POPULATION) population.push(NNLib.NN.mutate(net, 0.2, 0.3));
+    bestesNetz = net;
+    generation = 0;
+    btn.textContent = 'Backpropagation: aus';
+    document.getElementById('status').textContent = 'Backpropagation aus – das Netz lernt nur durch Mutation (Evolution, 20 Netze).';
+  } else {
+    population = null;
+    btn.textContent = 'Backpropagation: an';
+    document.getElementById('status').textContent = 'Backpropagation an – das Netz lernt durch Backpropagation.';
+  }
+}
+
+// Editor auf das beste Netz umstellen (nur bei Mutation: das beste
+// Netz wechselt je Generation).
+function editorAufBestesNetz() {
+  if (typeof NNEditor !== 'undefined' && NNEditor.istOffen() && NNEditor.aktuellesNetz() !== bestesNetz) {
+    NNEditor.open(bestesNetz, { title: 'NN-Editor – Buchstaben-Netz', onChange: netzGeaendert });
+  }
+}
+
+// Eine Generation Mutation (Backpropagation aus).
+function mutationsGeneration() {
+  const beispiele = beispieleErzeugen(25);
+  const ergebnisse = population.map(function (kandidat) {
+    return { netz: kandidat, genauigkeit: genauigkeitVon(kandidat, beispiele) };
+  });
+  ergebnisse.sort(function (a, b) { return b.genauigkeit - a.genauigkeit; });
+  bestesNetz = ergebnisse[0].netz;
+  net = bestesNetz;
+  editorAufBestesNetz();
+  generation++;
+  schritteGesamt += 100; // eine Generation zählt wie ein Trainings-Block
+  const eliten = ergebnisse.slice(0, 4).map(function (e) { return e.netz; });
+  const neu = eliten.slice();
+  while (neu.length < POPULATION) {
+    const vorbild = eliten[Math.floor(Math.random() * eliten.length)];
+    neu.push(NNLib.NN.mutate(vorbild, 0.2, 0.3));
+  }
+  population = neu;
+  const genauigkeit = ergebnisse[0].genauigkeit;
+  if (genauigkeit > rekordGenauigkeit) {
+    rekordGenauigkeit = genauigkeit;
+    kurveAktuell.push({ x: schritteGesamt, y: genauigkeit }); // neuer Rekord -> Punkt in der Kurve
+  }
+  document.getElementById('schritte').textContent = schritteGesamt;
+  document.getElementById('genau').textContent = genauigkeit + ' %';
+  document.getElementById('verlust').textContent = '–'; // kein Verlust bei Mutation
+  rekordeAnzeigen();
+  neuerBuchstabe(); // danach einen frischen Buchstaben zeigen
+  document.getElementById('status').textContent = 'Generation ' + generation + ' fertig, beste Genauigkeit ' + genauigkeit + ' %.';
+}
+
+// Ein Trainings-Block: Backpropagation an = 100 Schritte
+// Backpropagation, aus = eine Generation Mutation.
+function trainieren() {
+  if (!backpropAn) { mutationsGeneration(); return; }
+  let verlust = 0;
+  for (let i = 0; i < 100; i++) {
+    const b = BUCHSTABEN[Math.floor(Math.random() * BUCHSTABEN.length)];
+    buchstabeZeichnen(b);
+    zufallsLage();
+    const bitmap = kamerabildLesen();
+    const ziel = new Array(BUCHSTABEN.length).fill(0);
+    ziel[BUCHSTABEN.indexOf(b)] = 1;
+    verlust += net.train([bitmap], ziel, 0.1);
+    schritteGesamt++;
+  }
+  const mittlererVerlust = verlust / 100;
+  if (rekordVerlust === null || mittlererVerlust < rekordVerlust) rekordVerlust = mittlererVerlust;
+  const genauigkeit = genauigkeitMessen();
+  if (genauigkeit > rekordGenauigkeit) {
+    rekordGenauigkeit = genauigkeit;
+    kurveAktuell.push({ x: schritteGesamt, y: genauigkeit }); // neuer Rekord -> Punkt in der Kurve
+  }
+  document.getElementById('schritte').textContent = schritteGesamt;
+  document.getElementById('verlust').textContent = mittlererVerlust.toFixed(4);
+  document.getElementById('genau').textContent = genauigkeit + ' %';
+  rekordeAnzeigen();
+  neuerBuchstabe(); // danach einen frischen Buchstaben zeigen
+}
+
+// Training ununterbrochen: 100-Schritte-Blöcke in einer Schleife,
+// bis Stopp gedrückt wird. Läuft auch nach einer Netzänderung weiter
+// (dasselbe Netz-Objekt, vom Editor geändert).
+let trainingTimer = null;
+function trainingUmschalten() {
+  const btn = document.getElementById('trainingBtn');
+  if (trainingTimer) {
+    clearTimeout(trainingTimer);
+    trainingTimer = null;
+    btn.textContent = 'Training: Start';
+    document.getElementById('status').textContent = 'Training gestoppt (' + schritteGesamt + ' Schritte).';
+    return;
+  }
+  btn.textContent = 'Training: Stopp';
+  document.getElementById('status').textContent = 'Training läuft …';
+  const runde = function () {
+    trainieren();
+    if (trainingTimer !== null) trainingTimer = setTimeout(runde, 0);
+  };
+  trainingTimer = setTimeout(runde, 0);
+}
+
+neuerBuchstabe();
+rekordeAnzeigen();
+</script>
+</body>
+</html>

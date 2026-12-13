@@ -1,0 +1,319 @@
+<!-- NN-Projekt v1.39 (2026-12-12) -->
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ball fangen – nn.js</title>
+<style>
+  body { font-family: monospace; background: #111; color: #0f0; margin: 0; padding: 12px; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  button { font-family: monospace; background: #222; color: #0f0; border: 1px solid #0a0; padding: 6px 12px; margin: 2px; cursor: pointer; }
+  button:hover { background: #0a0; color: #000; }
+  .box { border: 1px solid #0a0; padding: 10px; margin-top: 10px; }
+  canvas { background: #000; display: block; }
+  small { color: #888; }
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/winbox@0.2.82/dist/winbox.bundle.min.js"></script>
+<script src="nn.js"></script>
+<script src="nn-editor.js"></script>
+</head>
+<body>
+<h1>Ball fangen</h1>
+<p><small>Prinzip: Die Simulation stellt den Input-Layer zur Verfügung (5 einzelne Werte:
+Ballposition, Ballgeschwindigkeit, Schlägerposition). Das Netz gibt den Output-Layer
+zurück (links, still, rechts). Trainiert wird per Evolution wie beim Autoparcour.</small></p>
+
+<div class="box">
+  <button id="trainingBtn" onclick="trainingGeneration()">Training (1 Generation)</button>
+  <button id="endlosBtn" onclick="trainingEndlosUmschalten()">Training endlos: Start</button>
+  <button id="spielBtn" onclick="spielenUmschalten()">Spielen (bestes Netz)</button>
+  <button onclick="editorOeffnen()">NN-Editor öffnen</button>
+  <span id="status"></span>
+</div>
+
+<div class="box">
+  <canvas id="welt" width="360" height="480"></canvas>
+  <p>Generation: <b id="gen">0</b> &nbsp; beste Fitness (gefangene Bälle): <b id="fit">–</b> &nbsp; gefangen: <b id="gefangen">0</b> &nbsp; verpasst: <b id="verpasst">0</b></p>
+</div>
+
+<div class="box">
+  <p><b>Rekorde</b></p>
+  <p>Gesamt: <span id="rekordGesamt">–</span></p>
+  <p>Dieses Netz (Netz <span id="netzNr">1</span>): <span id="rekordAktuell">–</span></p>
+  <p>Rekord-Kurve (beste Fitness über die Generationen) – dieses Netz grün, frühere Netze grau:</p>
+  <canvas id="rekordChart" width="480" height="180" style="width:100%;max-width:480px"></canvas>
+</div>
+
+<script>
+// --- Welt ---
+const W = 360, H = 480, SCHLAEGER_Y = H - 24, SCHLAEGER_BREITE = 70, SCHLAEGER_TEMPO = 5;
+const canvas = document.getElementById('welt');
+const ctx = canvas.getContext('2d');
+
+function neuerBall() {
+  return {
+    x: 20 + Math.random() * (W - 40), y: 10,
+    vx: Math.random() * 4 - 2, vy: 2.5 + Math.random() * 1.5
+  };
+}
+function startZustand() {
+  return { ball: neuerBall(), schlaegerX: W / 2, gefangen: 0, verpasst: 0 };
+}
+
+// --- Netz: Input [ballX, ballY, ballVX, ballVY, paddleX], Output [links, still, rechts] ---
+function neuesNetz() {
+  return new NNLib.NN({
+    name: 'Ballfangen-Netz',
+    inputExample: [0, 0, 0, 0, 0],
+    inputNames: ['Ball X', 'Ball Y', 'Ball VX', 'Ball VY', 'Schläger X'],
+    hiddenSizes: [12],
+    outputExample: [0, 0, 0],
+    outputNames: ['links', 'still', 'rechts'],
+    activation: 'tanh'
+  });
+}
+
+const POPULATION = 20;
+let population = [];
+for (let i = 0; i < POPULATION; i++) population.push(neuesNetz());
+let bestesNetz = population[0];
+let generation = 0;
+// Rekorde: beste Fitness (gefangene Bälle) – dieses Netz und alle
+// früheren Netze (Verlauf). Bei einer Netzänderung kommt der
+// bisherige Stand in den Verlauf und ein neues Netz fängt frisch an;
+// die Statistik bleibt mit den vorigen sichtbar.
+let netzNr = 1;
+let verlauf = []; // { netz, generation, fitness, kurve: [{x: Generation, y: Fitness}] }
+let rekordFitness = 0;
+let kurveAktuell = []; // Rekord-Kurve dieses Netzes: ein Punkt je neuem Rekord
+
+// Rekord-Chart: Die Rekord-Kurve (beste Fitness über die Generationen) –
+// dieses Netz grün, frühere Netze grau. Jeder Punkt ist ein neuer
+// Rekord; die Kurve ist eine Stufe (der Rekord bleibt, bis ein neuer kommt).
+function rekordChartZeichnen() {
+  var canvas = document.getElementById('rekordChart');
+  if (!canvas) return;
+  var ctx = canvas.getContext('2d');
+  var W = canvas.width, H = canvas.height;
+  ctx.fillStyle = '#111827'; ctx.fillRect(0, 0, W, H);
+  var links = 44, unten = 20, oben = 8, rechts = 8;
+  var bw = W - links - rechts, bh = H - oben - unten;
+  var kurven = verlauf.map(function (e) { return { punkte: e.kurve || [] }; });
+  kurven.push({ punkte: kurveAktuell, aktuell: true });
+  var xMax = 1, yMax = 1;
+  kurven.forEach(function (k) { k.punkte.forEach(function (p) { if (p.x > xMax) xMax = p.x; if (p.y > yMax) yMax = p.y; }); });
+  function px(x) { return links + x / xMax * bw; }
+  function py(y) { return oben + bh - y / yMax * bh; }
+  ctx.strokeStyle = '#374151'; ctx.fillStyle = '#9ca3af'; ctx.font = '11px monospace';
+  [0, 0.25, 0.5, 0.75, 1].forEach(function (f) {
+    var v = Math.round(f * yMax);
+    ctx.beginPath(); ctx.moveTo(links, py(v)); ctx.lineTo(W - rechts, py(v)); ctx.stroke();
+    ctx.textAlign = 'right'; ctx.fillText(v, links - 4, py(v) + 4);
+  });
+  ctx.textAlign = 'left'; ctx.fillText('0', links, H - 6);
+  ctx.textAlign = 'right'; ctx.fillText(xMax + ' Generationen', W - rechts, H - 6);
+  var hatPunkte = false;
+  kurven.forEach(function (k) {
+    if (k.punkte.length === 0) return;
+    hatPunkte = true;
+    ctx.strokeStyle = k.aktuell ? '#4ade80' : '#6b7280';
+    ctx.lineWidth = k.aktuell ? 2 : 1;
+    ctx.beginPath();
+    ctx.moveTo(px(0), py(0));
+    var letzterY = 0;
+    k.punkte.forEach(function (p) {
+      ctx.lineTo(px(p.x), py(letzterY));
+      ctx.lineTo(px(p.x), py(p.y));
+      letzterY = p.y;
+    });
+    ctx.lineTo(px(xMax), py(letzterY));
+    ctx.stroke();
+  });
+  if (!hatPunkte) {
+    ctx.fillStyle = '#9ca3af'; ctx.textAlign = 'center';
+    ctx.fillText('noch keine Rekorde – Training starten', W / 2, H / 2);
+  }
+}
+
+function rekordeAnzeigen() {
+  document.getElementById('netzNr').textContent = netzNr;
+  document.getElementById('rekordAktuell').textContent =
+    (generation > 0)
+      ? 'beste Fitness ' + rekordFitness + ' (gefangene Bälle), Generation ' + generation
+      : 'noch nicht trainiert';
+  let besteFitness = rekordFitness;
+  verlauf.forEach(function (e) { if (e.fitness > besteFitness) besteFitness = e.fitness; });
+  document.getElementById('rekordGesamt').textContent =
+    (besteFitness > 0) ? 'beste Fitness ' + besteFitness + ' (gefangene Bälle)' : '–';
+  // Frühere Netze: ihre Rekord-Kurven stehen im Chart.
+  rekordChartZeichnen();
+}
+
+function argmax(arr) {
+  let best = 0;
+  for (let i = 1; i < arr.length; i++) if (arr[i] > arr[best]) best = i;
+  return best;
+}
+
+function schritt(z, netz) {
+  // Simulation stellt den Input-Layer (normierte Einzelwerte).
+  const eingabe = [
+    z.ball.x / W, z.ball.y / H,
+    z.ball.vx / 3, z.ball.vy / 4,
+    z.schlaegerX / W
+  ];
+  const ausgabe = netz.forward(eingabe).outputLayer;
+  const aktion = argmax(ausgabe); // 0 = links, 1 = still, 2 = rechts
+  if (aktion === 0) z.schlaegerX -= SCHLAEGER_TEMPO;
+  if (aktion === 2) z.schlaegerX += SCHLAEGER_TEMPO;
+  z.schlaegerX = Math.max(SCHLAEGER_BREITE / 2, Math.min(W - SCHLAEGER_BREITE / 2, z.schlaegerX));
+
+  z.ball.x += z.ball.vx;
+  z.ball.y += z.ball.vy;
+  if (z.ball.x < 6) { z.ball.x = 6; z.ball.vx = Math.abs(z.ball.vx); }
+  if (z.ball.x > W - 6) { z.ball.x = W - 6; z.ball.vx = -Math.abs(z.ball.vx); }
+  if (z.ball.y >= SCHLAEGER_Y - 8 && z.ball.y <= SCHLAEGER_Y + 8 &&
+      Math.abs(z.ball.x - z.schlaegerX) < SCHLAEGER_BREITE / 2 + 6) {
+    z.gefangen++;
+    z.ball = neuerBall();
+  } else if (z.ball.y > H) {
+    z.verpasst++;
+    z.ball = neuerBall();
+  }
+}
+
+function episode(netz, schritteMax) {
+  const z = startZustand();
+  for (let i = 0; i < schritteMax; i++) schritt(z, netz);
+  return { fitness: z.gefangen, zustand: z };
+}
+
+// Editor öffnen: Nimmt immer das aktuell beste Netz. Ist der Editor
+// schon offen, wechselt er darauf (Meldung onChange, damit die
+// Simulation alle Agenten neu ausstattet und neu startet).
+function editorOeffnen() {
+  openNNEditor(bestesNetz, { title: 'NN-Editor – Ball fangen', onChange: netzGeaendert });
+}
+// Offenen Editor auf das aktuell beste Netz umstellen (nach einer
+// Generation). Ist der Editor zu, passiert nichts – er wird erst
+// beim Öffnen mit dem besten Netz befüllt (siehe editorOeffnen).
+function editorAufBestesNetz() {
+  if (typeof NNEditor !== 'undefined' && NNEditor.istOffen() && NNEditor.aktuellesNetz() !== bestesNetz) {
+    NNEditor.open(bestesNetz, { title: 'NN-Editor – Ball fangen', onChange: netzGeaendert });
+  }
+}
+// Netz im Editor geändert: Alle Agenten bekommen das neue Netz –
+// das geänderte Netz selbst plus mutierte Kopien davon (sonst wären
+// alle 20 Agenten identisch). Generation wieder auf 0, laufendes
+// Spiel stoppen, neue Simulation startet mit dem geänderten Netz.
+// Ein laufendes Endlos-Training läuft weiter, jetzt mit der neuen
+// Population (die nächste Generation nutzt sie).
+function netzGeaendert(netz) {
+  if (generation > 0) {
+    verlauf.push({ netz: netzNr, generation: generation, fitness: rekordFitness, kurve: kurveAktuell });
+  }
+  netzNr++;
+  generation = 0;
+  rekordFitness = 0;
+  kurveAktuell = [];
+  population = [netz];
+  while (population.length < POPULATION) population.push(NNLib.NN.mutate(netz, 0.2, 0.3));
+  bestesNetz = netz;
+  if (spielTimer) spielenUmschalten();
+  document.getElementById('gen').textContent = '0';
+  document.getElementById('fit').textContent = '–';
+  document.getElementById('gefangen').textContent = '0';
+  document.getElementById('verpasst').textContent = '0';
+  rekordeAnzeigen();
+  document.getElementById('status').textContent = 'Netz geändert – neue Simulation mit dem geänderten Netz.';
+}
+
+function trainingGeneration() {
+  const ergebnisse = population.map(function (netz) {
+    return { netz: netz, ergebnis: episode(netz, 600) };
+  });
+  ergebnisse.sort(function (a, b) { return b.ergebnis.fitness - a.ergebnis.fitness; });
+  bestesNetz = ergebnisse[0].netz;
+  editorAufBestesNetz();
+  generation++;
+  const eliten = ergebnisse.slice(0, 4).map(function (e) { return e.netz; });
+  const neu = eliten.slice();
+  while (neu.length < POPULATION) {
+    const vorbild = eliten[Math.floor(Math.random() * eliten.length)];
+    neu.push(NNLib.NN.mutate(vorbild, 0.2, 0.3));
+  }
+  population = neu;
+  if (ergebnisse[0].ergebnis.fitness > rekordFitness) {
+    rekordFitness = ergebnisse[0].ergebnis.fitness;
+    kurveAktuell.push({ x: generation, y: rekordFitness }); // neuer Rekord -> Punkt in der Kurve
+  }
+  document.getElementById('gen').textContent = generation;
+  document.getElementById('fit').textContent = ergebnisse[0].ergebnis.fitness;
+  rekordeAnzeigen();
+  document.getElementById('status').textContent = 'Generation ' + generation + ' fertig.';
+  zeichnen(ergebnisse[0].ergebnis.zustand);
+}
+
+// --- Training endlos: Generationen laufen, bis Stopp gedrückt wird ---
+let endlosTimer = null;
+function trainingEndlosUmschalten() {
+  const btn = document.getElementById('endlosBtn');
+  if (endlosTimer) {
+    clearTimeout(endlosTimer);
+    endlosTimer = null;
+    btn.textContent = 'Training endlos: Start';
+    document.getElementById('trainingBtn').disabled = false;
+    document.getElementById('status').textContent = 'Endlos-Training gestoppt (Generation ' + generation + ').';
+    return;
+  }
+  // Spielen stoppen, damit das beste Netz nicht mittendrin wechselt.
+  if (spielTimer) spielenUmschalten();
+  document.getElementById('trainingBtn').disabled = true;
+  btn.textContent = 'Training endlos: Stopp';
+  document.getElementById('status').textContent = 'Endlos-Training läuft …';
+  const runde = function () {
+    trainingGeneration();
+    if (endlosTimer !== null) endlosTimer = setTimeout(runde, 0);
+  };
+  endlosTimer = setTimeout(runde, 0);
+}
+
+function zeichnen(z) {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+  if (!z) return;
+  ctx.fillStyle = '#0f0';
+  ctx.beginPath();
+  ctx.arc(z.ball.x, z.ball.y, 7, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillRect(z.schlaegerX - SCHLAEGER_BREITE / 2, SCHLAEGER_Y, SCHLAEGER_BREITE, 10);
+}
+
+// --- Spielen (bestes Netz, animiert) ---
+let spielTimer = null;
+let spielZustand = null;
+function spielenUmschalten() {
+  const btn = document.getElementById('spielBtn');
+  if (spielTimer) {
+    clearInterval(spielTimer);
+    spielTimer = null;
+    btn.textContent = 'Spielen (bestes Netz)';
+    return;
+  }
+  spielZustand = startZustand();
+  btn.textContent = 'Stopp';
+  spielTimer = setInterval(function () {
+    schritt(spielZustand, bestesNetz);
+    document.getElementById('gefangen').textContent = spielZustand.gefangen;
+    document.getElementById('verpasst').textContent = spielZustand.verpasst;
+    zeichnen(spielZustand);
+  }, 50);
+}
+
+zeichnen(startZustand());
+rekordeAnzeigen();
+</script>
+</body>
+</html>

@@ -1,0 +1,361 @@
+<!-- NN-Projekt v1.39 (2026-12-12) -->
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Autoparcour – nn.js</title>
+<style>
+  body { font-family: monospace; background: #111; color: #0f0; margin: 0; padding: 12px; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  button { font-family: monospace; background: #222; color: #0f0; border: 1px solid #0a0; padding: 6px 12px; margin: 2px; cursor: pointer; }
+  button:hover { background: #0a0; color: #000; }
+  .box { border: 1px solid #0a0; padding: 10px; margin-top: 10px; }
+  canvas { background: #000; display: block; }
+  small { color: #888; }
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/winbox@0.2.82/dist/winbox.bundle.min.js"></script>
+<script src="nn.js"></script>
+<script src="nn-editor.js"></script>
+</head>
+<body>
+<h1>Autoparcour</h1>
+<p><small>Prinzip: Die Simulation stellt den Input-Layer zur Verfügung (Blick-Bitmap 8×8
+vor dem Auto + Geschwindigkeit als einzelner Wert). Das Netz gibt den Output-Layer
+zurück (Lenken, Gas). Trainiert wird per Evolution: die besten Netze überleben,
+der Rest sind mutierte Kopien.</small></p>
+
+<div class="box">
+  <button id="trainingBtn" onclick="trainingGeneration()">Training (1 Generation)</button>
+  <button id="endlosBtn" onclick="trainingEndlosUmschalten()">Training endlos: Start</button>
+  <button id="fahrBtn" onclick="fahrenUmschalten()">Fahren (bestes Netz)</button>
+  <button onclick="editorOeffnen()">NN-Editor öffnen</button>
+  <span id="status"></span>
+</div>
+
+<div class="box">
+  <canvas id="welt" width="480" height="360"></canvas>
+  <p>Generation: <b id="gen">0</b> &nbsp; beste Fitness: <b id="fit">–</b> &nbsp; Checkpoints: <b id="cp">–</b> &nbsp; Geschwindigkeit: <b id="speed">–</b></p>
+</div>
+
+<div class="box">
+  <p><b>Rekorde</b></p>
+  <p>Gesamt: <span id="rekordGesamt">–</span></p>
+  <p>Dieses Netz (Netz <span id="netzNr">1</span>): <span id="rekordAktuell">–</span></p>
+  <p>Rekord-Kurve (beste Fitness über die Generationen) – dieses Netz grün, frühere Netze grau:</p>
+  <canvas id="rekordChart" width="480" height="180" style="width:100%;max-width:480px"></canvas>
+</div>
+
+<script>
+// --- Strecke: Oval als Offscreen-Canvas, Straße = weiße Pixel ---
+const W = 480, H = 360, CX = 240, CY = 180, RX = 190, RY = 130, STRASSENBREITE = 46;
+const off = document.createElement('canvas');
+off.width = W; off.height = H;
+const octx = off.getContext('2d');
+octx.fillStyle = '#000';
+octx.fillRect(0, 0, W, H);
+octx.strokeStyle = '#fff';
+octx.lineWidth = STRASSENBREITE;
+octx.beginPath();
+octx.ellipse(CX, CY, RX, RY, 0, 0, Math.PI * 2);
+octx.stroke();
+const strassenDaten = octx.getImageData(0, 0, W, H).data;
+function istStrasse(x, y) {
+  const ix = Math.round(x), iy = Math.round(y);
+  if (ix < 0 || iy < 0 || ix >= W || iy >= H) return false;
+  return strassenDaten[(iy * W + ix) * 4] > 128;
+}
+
+// Checkpoints: 8 Punkte auf dem Oval, in Fahrtrichtung der Reihe nach.
+const CHECKPOINTS = [];
+for (let k = 0; k < 8; k++) {
+  const t = k * Math.PI / 4;
+  CHECKPOINTS.push({ x: CX + RX * Math.cos(t), y: CY + RY * Math.sin(t) });
+}
+
+const canvas = document.getElementById('welt');
+const ctx = canvas.getContext('2d');
+
+// --- Netz: Input [Blick-Bitmap 8x8, Geschwindigkeit], Output [Lenken, Gas] ---
+function leereBitmap8() {
+  const b = [];
+  for (let y = 0; y < 8; y++) b.push(new Array(8).fill(0));
+  return b;
+}
+function neuesNetz() {
+  return new NNLib.NN({
+    name: 'Autoparcour-Netz',
+    inputExample: [leereBitmap8(), 0],
+    inputNames: ['Blick 8×8', 'Geschwindigkeit'],
+    hiddenSizes: [16],
+    outputExample: [0, 0],
+    outputNames: ['Lenken', 'Gas'],
+    activation: 'tanh'
+  });
+}
+
+const POPULATION = 20;
+let population = [];
+for (let i = 0; i < POPULATION; i++) population.push(neuesNetz());
+let bestesNetz = population[0];
+let generation = 0;
+// Rekorde: beste Fitness / meisten Checkpoints – dieses Netz und
+// alle früheren Netze (Verlauf). Bei einer Netzänderung kommt der
+// bisherige Stand in den Verlauf und ein neues Netz fängt frisch an;
+// die Statistik bleibt mit den vorigen sichtbar.
+let netzNr = 1;
+let verlauf = []; // { netz, generation, fitness, cp, kurve: [{x: Generation, y: Fitness}] }
+let rekordFitness = 0;
+let rekordCp = 0;
+let kurveAktuell = []; // Rekord-Kurve dieses Netzes: ein Punkt je neuem Rekord
+
+// Rekord-Chart: Die Rekord-Kurve (beste Fitness über die Generationen) –
+// dieses Netz grün, frühere Netze grau. Jeder Punkt ist ein neuer
+// Rekord; die Kurve ist eine Stufe (der Rekord bleibt, bis ein neuer kommt).
+function rekordChartZeichnen() {
+  var canvas = document.getElementById('rekordChart');
+  if (!canvas) return;
+  var ctx = canvas.getContext('2d');
+  var W = canvas.width, H = canvas.height;
+  ctx.fillStyle = '#111827'; ctx.fillRect(0, 0, W, H);
+  var links = 44, unten = 20, oben = 8, rechts = 8;
+  var bw = W - links - rechts, bh = H - oben - unten;
+  var kurven = verlauf.map(function (e) { return { punkte: e.kurve || [] }; });
+  kurven.push({ punkte: kurveAktuell, aktuell: true });
+  var xMax = 1, yMax = 1;
+  kurven.forEach(function (k) { k.punkte.forEach(function (p) { if (p.x > xMax) xMax = p.x; if (p.y > yMax) yMax = p.y; }); });
+  function px(x) { return links + x / xMax * bw; }
+  function py(y) { return oben + bh - y / yMax * bh; }
+  ctx.strokeStyle = '#374151'; ctx.fillStyle = '#9ca3af'; ctx.font = '11px monospace';
+  [0, 0.25, 0.5, 0.75, 1].forEach(function (f) {
+    var v = Math.round(f * yMax);
+    ctx.beginPath(); ctx.moveTo(links, py(v)); ctx.lineTo(W - rechts, py(v)); ctx.stroke();
+    ctx.textAlign = 'right'; ctx.fillText(v, links - 4, py(v) + 4);
+  });
+  ctx.textAlign = 'left'; ctx.fillText('0', links, H - 6);
+  ctx.textAlign = 'right'; ctx.fillText(xMax + ' Generationen', W - rechts, H - 6);
+  var hatPunkte = false;
+  kurven.forEach(function (k) {
+    if (k.punkte.length === 0) return;
+    hatPunkte = true;
+    ctx.strokeStyle = k.aktuell ? '#4ade80' : '#6b7280';
+    ctx.lineWidth = k.aktuell ? 2 : 1;
+    ctx.beginPath();
+    ctx.moveTo(px(0), py(0));
+    var letzterY = 0;
+    k.punkte.forEach(function (p) {
+      ctx.lineTo(px(p.x), py(letzterY));
+      ctx.lineTo(px(p.x), py(p.y));
+      letzterY = p.y;
+    });
+    ctx.lineTo(px(xMax), py(letzterY));
+    ctx.stroke();
+  });
+  if (!hatPunkte) {
+    ctx.fillStyle = '#9ca3af'; ctx.textAlign = 'center';
+    ctx.fillText('noch keine Rekorde – Training starten', W / 2, H / 2);
+  }
+}
+
+function rekordeAnzeigen() {
+  document.getElementById('netzNr').textContent = netzNr;
+  document.getElementById('rekordAktuell').textContent =
+    (generation > 0)
+      ? 'beste Fitness ' + rekordFitness + ', Checkpoints ' + rekordCp + ', Generation ' + generation
+      : 'noch nicht trainiert';
+  let besteFitness = rekordFitness, meisteCp = rekordCp;
+  verlauf.forEach(function (e) {
+    if (e.fitness > besteFitness) besteFitness = e.fitness;
+    if (e.cp > meisteCp) meisteCp = e.cp;
+  });
+  document.getElementById('rekordGesamt').textContent =
+    (besteFitness > 0) ? 'beste Fitness ' + besteFitness + ', Checkpoints ' + meisteCp : '–';
+  // Frühere Netze: ihre Rekord-Kurven stehen im Chart.
+  rekordChartZeichnen();
+}
+
+function startZustand() {
+  return { x: CX + RX, y: CY, winkel: Math.PI / 2, tempo: 0, cp: 0, strassenSchritte: 0 };
+}
+
+// Blick-Bitmap: 8x8 Punkte vor dem Auto, im Auto-Koordinatensystem abgetastet.
+function blickBitmap(auto) {
+  const vorwaerts = { x: Math.cos(auto.winkel), y: Math.sin(auto.winkel) };
+  const rechts = { x: -Math.sin(auto.winkel), y: Math.cos(auto.winkel) };
+  const bitmap = [];
+  for (let r = 0; r < 8; r++) {
+    const zeile = [];
+    const d = 12 + r * 6;
+    for (let c = 0; c < 8; c++) {
+      const l = (c - 3.5) * 7;
+      const px = auto.x + vorwaerts.x * d + rechts.x * l;
+      const py = auto.y + vorwaerts.y * d + rechts.y * l;
+      zeile.push(istStrasse(px, py) ? 1 : 0);
+    }
+    bitmap.push(zeile);
+  }
+  return bitmap;
+}
+
+function schritt(auto, netz) {
+  const eingabe = [blickBitmap(auto), auto.tempo / 4];
+  const ausgabe = netz.forward(eingabe).outputLayer;
+  const lenken = Math.max(-1, Math.min(1, ausgabe[0]));
+  const gas = Math.max(0, Math.min(1, (ausgabe[1] + 1) / 2));
+  auto.winkel += lenken * 0.09 * (0.5 + auto.tempo * 0.15);
+  const aufStrasse = istStrasse(auto.x, auto.y);
+  auto.tempo += gas * 0.25 - 0.02 * auto.tempo - (aufStrasse ? 0 : 0.12);
+  auto.tempo = Math.max(0, Math.min(4.5, auto.tempo));
+  auto.x = Math.max(0, Math.min(W - 1, auto.x + Math.cos(auto.winkel) * auto.tempo));
+  auto.y = Math.max(0, Math.min(H - 1, auto.y + Math.sin(auto.winkel) * auto.tempo));
+  if (aufStrasse) auto.strassenSchritte++;
+  const ziel = CHECKPOINTS[auto.cp % 8];
+  if (Math.hypot(auto.x - ziel.x, auto.y - ziel.y) < 32) auto.cp++;
+  return aufStrasse;
+}
+
+function episode(netz, schritteMax) {
+  const auto = startZustand();
+  for (let i = 0; i < schritteMax; i++) schritt(auto, netz);
+  return { fitness: auto.cp * 200 + auto.strassenSchritte, checkpoints: auto.cp, auto: auto };
+}
+
+// Editor öffnen: Nimmt immer das aktuell beste Netz. Ist der Editor
+// schon offen, wechselt er darauf (Meldung onChange, damit die
+// Simulation alle Agenten neu ausstattet und neu startet).
+function editorOeffnen() {
+  openNNEditor(bestesNetz, { title: 'NN-Editor – Autoparcour', onChange: netzGeaendert });
+}
+// Offenen Editor auf das aktuell beste Netz umstellen (nach einer
+// Generation). Ist der Editor zu, passiert nichts – er wird erst
+// beim Öffnen mit dem besten Netz befüllt (siehe editorOeffnen).
+function editorAufBestesNetz() {
+  if (typeof NNEditor !== 'undefined' && NNEditor.istOffen() && NNEditor.aktuellesNetz() !== bestesNetz) {
+    NNEditor.open(bestesNetz, { title: 'NN-Editor – Autoparcour', onChange: netzGeaendert });
+  }
+}
+// Netz im Editor geändert: Alle Agenten bekommen das neue Netz –
+// das geänderte Netz selbst plus mutierte Kopien davon (sonst wären
+// alle 20 Agenten identisch). Generation wieder auf 0, laufende
+// Fahrt stoppen, neue Simulation startet mit dem geänderten Netz.
+// Der bisherige Stand (Rekorde) kommt in den Verlauf und bleibt mit
+// den vorigen Statistiken sichtbar. Ein laufendes Endlos-Training
+// läuft weiter, jetzt mit der neuen Population.
+function netzGeaendert(netz) {
+  if (generation > 0) {
+    verlauf.push({ netz: netzNr, generation: generation, fitness: rekordFitness, cp: rekordCp, kurve: kurveAktuell });
+  }
+  netzNr++;
+  generation = 0;
+  rekordFitness = 0;
+  rekordCp = 0;
+  kurveAktuell = [];
+  population = [netz];
+  while (population.length < POPULATION) population.push(NNLib.NN.mutate(netz, 0.2, 0.3));
+  bestesNetz = netz;
+  if (fahrTimer) fahrenUmschalten();
+  document.getElementById('gen').textContent = '0';
+  document.getElementById('fit').textContent = '–';
+  document.getElementById('cp').textContent = '–';
+  rekordeAnzeigen();
+  document.getElementById('status').textContent = 'Netz geändert – neue Simulation mit dem geänderten Netz.';
+}
+
+function trainingGeneration() {
+  const ergebnisse = population.map(function (netz) {
+    return { netz: netz, ergebnis: episode(netz, 400) };
+  });
+  ergebnisse.sort(function (a, b) { return b.ergebnis.fitness - a.ergebnis.fitness; });
+  bestesNetz = ergebnisse[0].netz;
+  editorAufBestesNetz();
+  generation++;
+  // Beste 4 behalten, Rest sind mutierte Kopien von zufälligen Eliten.
+  const eliten = ergebnisse.slice(0, 4).map(function (e) { return e.netz; });
+  const neu = eliten.slice();
+  while (neu.length < POPULATION) {
+    const vorbild = eliten[Math.floor(Math.random() * eliten.length)];
+    neu.push(NNLib.NN.mutate(vorbild, 0.2, 0.3));
+  }
+  population = neu;
+  if (ergebnisse[0].ergebnis.fitness > rekordFitness) {
+    rekordFitness = ergebnisse[0].ergebnis.fitness;
+    rekordCp = ergebnisse[0].ergebnis.checkpoints;
+    kurveAktuell.push({ x: generation, y: rekordFitness }); // neuer Rekord -> Punkt in der Kurve
+  }
+  document.getElementById('gen').textContent = generation;
+  document.getElementById('fit').textContent = ergebnisse[0].ergebnis.fitness;
+  document.getElementById('cp').textContent = ergebnisse[0].ergebnis.checkpoints;
+  rekordeAnzeigen();
+  document.getElementById('status').textContent = 'Generation ' + generation + ' fertig.';
+  zeichnen(ergebnisse[0].ergebnis.auto);
+}
+
+// --- Training endlos: Generationen laufen, bis Stopp gedrückt wird ---
+let endlosTimer = null;
+function trainingEndlosUmschalten() {
+  const btn = document.getElementById('endlosBtn');
+  if (endlosTimer) {
+    clearTimeout(endlosTimer);
+    endlosTimer = null;
+    btn.textContent = 'Training endlos: Start';
+    document.getElementById('trainingBtn').disabled = false;
+    document.getElementById('status').textContent = 'Endlos-Training gestoppt (Generation ' + generation + ').';
+    return;
+  }
+  // Fahren stoppen, damit das beste Netz nicht mittendrin wechselt.
+  if (fahrTimer) fahrenUmschalten();
+  document.getElementById('trainingBtn').disabled = true;
+  btn.textContent = 'Training endlos: Stopp';
+  document.getElementById('status').textContent = 'Endlos-Training läuft …';
+  const runde = function () {
+    trainingGeneration();
+    if (endlosTimer !== null) endlosTimer = setTimeout(runde, 0);
+  };
+  endlosTimer = setTimeout(runde, 0);
+}
+
+function zeichnen(auto) {
+  ctx.drawImage(off, 0, 0);
+  ctx.fillStyle = '#0ff';
+  CHECKPOINTS.forEach(function (p) { ctx.fillRect(p.x - 2, p.y - 2, 4, 4); });
+  if (!auto) return;
+  ctx.save();
+  ctx.translate(auto.x, auto.y);
+  ctx.rotate(auto.winkel);
+  ctx.fillStyle = istStrasse(auto.x, auto.y) ? '#0f0' : '#f00';
+  ctx.beginPath();
+  ctx.moveTo(10, 0); ctx.lineTo(-7, -6); ctx.lineTo(-7, 6); ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+// --- Fahren (bestes Netz, animiert) ---
+let fahrTimer = null;
+let fahrAuto = null, fahrSchritte = 0;
+function fahrenUmschalten() {
+  const btn = document.getElementById('fahrBtn');
+  if (fahrTimer) {
+    clearInterval(fahrTimer);
+    fahrTimer = null;
+    btn.textContent = 'Fahren (bestes Netz)';
+    return;
+  }
+  fahrAuto = startZustand();
+  fahrSchritte = 0;
+  btn.textContent = 'Stopp';
+  fahrTimer = setInterval(function () {
+    schritt(fahrAuto, bestesNetz);
+    fahrSchritte++;
+    document.getElementById('speed').textContent = fahrAuto.tempo.toFixed(2);
+    document.getElementById('cp').textContent = fahrAuto.cp;
+    zeichnen(fahrAuto);
+    if (fahrSchritte >= 400) fahrenUmschalten();
+  }, 50);
+}
+
+zeichnen(startZustand());
+rekordeAnzeigen();
+</script>
+</body>
+</html>
